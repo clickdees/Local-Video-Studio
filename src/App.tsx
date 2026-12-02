@@ -5,7 +5,7 @@ import {
   Maximize2, Minimize2, Plus, Redo2, Save, Scissors, Settings2, Sparkles, Trash2, Undo2, Upload,
   Video, X,
 } from 'lucide-react';
-import { checkHealth, exportProject, listProjects, loadProject, saveProject, uploadAsset, type ProjectListItem } from './api';
+import { checkHealth, deleteProject, exportProject, listProjects, loadProject, saveProject, uploadAsset, type ProjectListItem } from './api';
 import {
   applyOperation as applyOperationForValidation, clipDuration, createEditorState, createProject, editorReducer, formatDuration,
   getDefaultTrack, prettyTime, projectDuration,
@@ -406,6 +406,34 @@ export default function App() {
     }
   }
 
+  async function handleDuplicateProject() {
+    try {
+      const savedProjects = await listProjects();
+      const baseName = `${project.name} copy`;
+      let copyName = baseName;
+      let sequence = 2;
+      while (savedProjects.some((item) => item.name.toLowerCase() === copyName.toLowerCase())) copyName = `${baseName} ${sequence++}`;
+      const now = new Date().toISOString();
+      const copy = structuredClone(project);
+      copy.id = `project-${crypto.randomUUID()}`;
+      copy.name = copyName;
+      copy.createdAt = now;
+      copy.updatedAt = now;
+      const copyState = createEditorState(copy);
+      await saveProject(copyState);
+      dispatch({ type: 'load', state: copyState });
+      setSelectedClipId(null);
+      setSelectedTextId(null);
+      setSelectedProjectToOpen(copy.id);
+      updatePlayhead(0);
+      setIsPlaying(false);
+      setProjectList(await listProjects());
+      showNotice(`Saved a copy as “${copyName}”. Your original project is unchanged.`);
+    } catch (error) {
+      showNotice(error instanceof Error ? error.message : 'Could not save a project copy.');
+    }
+  }
+
   async function handleOpenProject() {
     if (!selectedProjectToOpen) return;
     try {
@@ -422,6 +450,26 @@ export default function App() {
       showNotice(`Opened ${loaded.project.name}.`);
     } catch (error) {
       showNotice(error instanceof Error ? error.message : 'Could not open project.');
+    }
+  }
+
+  async function handleDeleteSavedProject() {
+    if (!selectedProjectToOpen) return;
+    if (selectedProjectToOpen === project.id) {
+      showNotice('The open project cannot be deleted. Create a copy or switch to another project first.');
+      return;
+    }
+    const savedProject = projectList.find((item) => item.id === selectedProjectToOpen);
+    if (!savedProject) return;
+    if (!window.confirm(`Delete saved project “${savedProject.name}”? This removes the saved project only. Its media files stay on this computer.`)) return;
+    try {
+      await deleteProject(savedProject.id);
+      setProjectList(await listProjects());
+      setSelectedProjectToOpen('');
+      showNotice(`Deleted saved project “${savedProject.name}”.`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Could not delete the saved project.';
+      showNotice(message === 'Project endpoint not found.' ? 'Restart npm run dev to load the saved-project deletion feature.' : message);
     }
   }
 
@@ -810,8 +858,9 @@ export default function App() {
               {projectList.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
             </select>
             <button className="icon-button" onClick={() => void handleOpenProject()} disabled={!selectedProjectToOpen} title="Open selected project"><FolderOpen size={16} /></button>
+            <button className="icon-button" onClick={() => void handleDeleteSavedProject()} disabled={!selectedProjectToOpen || selectedProjectToOpen === project.id} title={selectedProjectToOpen === project.id ? 'Switch to another project before deleting the open project' : 'Delete selected saved project'} aria-label="Delete selected saved project"><Trash2 size={14} /></button>
           </div>
-          <button className="tool-button" onClick={() => void handleSave()}><Save size={15} /><span>Save</span></button><button className="tool-button primary" onClick={() => void handleExport()} disabled={exporting || !ffmpegReady}><Video size={15} /><span>{exporting ? 'Rendering…' : 'Export MP4'}</span></button>
+          <button className="tool-button" onClick={() => void handleSave()}><Save size={15} /><span>Save</span></button><button className="tool-button" onClick={() => void handleDuplicateProject()} title="Create a new project copy and keep the original"><Copy size={14} /><span>Save copy</span></button><button className="tool-button primary" onClick={() => void handleExport()} disabled={exporting || !ffmpegReady}><Video size={15} /><span>{exporting ? 'Rendering…' : 'Export MP4'}</span></button>
         </div>
         <div className="topbar-right">
           <div className={`status-pill ${backendStatus}`}><span className="status-dot" />{backendStatus === 'ready' ? 'Local engine ready' : backendStatus === 'checking' ? 'Connecting…' : 'Backend offline'}</div>

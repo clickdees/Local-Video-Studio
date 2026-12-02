@@ -1,7 +1,7 @@
 import http from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
-import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { pipeline } from 'node:stream/promises';
@@ -33,6 +33,28 @@ function sendJson(res, status, data) {
 function safeFilename(input = 'untitled') {
   const base = path.basename(input).replace(/[^a-zA-Z0-9._ -]/g, '_').replace(/\s+/g, '_').slice(0, 120);
   return base || 'untitled';
+}
+
+function safeExportBaseName(input = 'Untitled Project') {
+  const base = String(input).replace(/[<>:"/\\|?*\x00-\x1f]/g, '-').replace(/\s+/g, ' ').trim().replace(/[. ]+$/g, '').slice(0, 100);
+  return base || 'Untitled Project';
+}
+
+async function reserveExportFile(projectName) {
+  const now = new Date();
+  const date = `${String(now.getDate()).padStart(2, '0')}-${String(now.getMonth() + 1).padStart(2, '0')}-${now.getFullYear()}`;
+  const base = `${safeExportBaseName(projectName)}-${date}`;
+  for (let sequence = 1; ; sequence++) {
+    const suffix = sequence === 1 ? '' : `-${sequence}`;
+    const filename = `${base}${suffix}.mp4`;
+    const output = path.join(exportsDir, filename);
+    try {
+      await writeFile(output, '', { flag: 'wx' });
+      return { filename, output };
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw error;
+    }
+  }
 }
 
 function getMimeType(filename) {
@@ -180,6 +202,15 @@ async function handleProjects(req, res, url) {
       try { return sendJson(res, 200, JSON.parse(await readFile(target, 'utf8'))); }
       catch { return sendJson(res, 404, { error: 'Project not found.' }); }
     }
+    if (req.method === 'DELETE') {
+      try {
+        await unlink(target);
+        return sendJson(res, 200, { ok: true });
+      } catch (error) {
+        if (error?.code === 'ENOENT') return sendJson(res, 404, { error: 'Project not found.' });
+        throw error;
+      }
+    }
     if (req.method === 'PUT') {
       try {
         const data = await readJsonBody(req);
@@ -232,8 +263,6 @@ async function handleExport(req, res) {
   const fps = Math.max(1, Math.min(60, Number(settings.fps || project.canvas?.fps || 30)));
   const duration = Math.max(0, ...project.clips.map((clip) => Number(clip.start) + Math.max(0, Number(clip.sourceOut) - Number(clip.sourceIn))), ...(project.textOverlays || []).map((item) => Number(item.start) + Number(item.duration)));
   if (!duration || !Number.isFinite(duration)) return sendJson(res, 400, { error: 'Add at least one clip or text overlay before exporting.' });
-  const fileName = `local-video-${Date.now()}.mp4`;
-  const output = path.join(exportsDir, fileName);
   const args = ['-y', '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', `color=c=0x08090c:s=${width}x${height}:r=${fps}:d=${duration.toFixed(3)}`];
   const graph = [];
   const temporaryTextFiles = [];
@@ -346,6 +375,7 @@ async function handleExport(req, res) {
   else args.push('-an');
   args.push('-c:v', 'libx264', '-preset', 'veryfast', '-crf', String(Math.max(18, Math.min(28, Number(settings.crf || 22)))), '-pix_fmt', 'yuv420p', '-r', String(fps));
   if (audioLabels.length) args.push('-c:a', 'aac', '-b:a', '192k');
+  const { filename: fileName, output } = await reserveExportFile(project.name);
   args.push('-t', duration.toFixed(3), '-movflags', '+faststart', output);
   try {
     await execFileAsync('ffmpeg', args, { timeout: 1000 * 60 * 60, maxBuffer: 8 * 1024 * 1024 });

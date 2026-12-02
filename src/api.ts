@@ -35,6 +35,10 @@ export async function loadProject(id: string): Promise<PersistedEditorState> {
   return request(`/api/projects/${encodeURIComponent(id)}`);
 }
 
+export async function deleteProject(id: string): Promise<void> {
+  await request(`/api/projects/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
 export interface ExportResult { ok: boolean; filename: string; url: string; size: number; duration: number; width: number; height: number; fps: number }
 export async function exportProject(project: PersistedEditorState['project']): Promise<ExportResult> {
   return request('/api/export', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ project, settings: project.canvas }) });

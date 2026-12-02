@@ -47,7 +47,8 @@ Open the Vite URL printed in the terminal (usually <http://127.0.0.1:5173>; Vite
 - Per-clip fade-in and fade-out transitions with quick, smooth, slow and cinematic presets; audio fades affect volume and visual fades affect opacity.
 - Editable text overlays with timeline placement, duration, size and colour.
 - Native FFmpeg MP4 export with layered video/image compositing, text overlays and mixed audio tracks.
-- Save and reopen project JSON through the local Node.js service.
+- Export names use the project name and `DD-MM-YYYY` date; same-day exports get a numeric suffix rather than replacing an earlier file.
+- Save, reopen, create independent project copies and delete older saved projects through the local Node.js service. Deleting a saved project leaves its media files in local storage.
 - Local media streaming with HTTP byte-range support for browser video seeking.
 - Keyboard shortcuts: Space to play/pause, Delete to remove the selected clip, Ctrl/Cmd+S to save, Ctrl/Cmd+Z to undo and Ctrl/Cmd+Shift+Z (or Ctrl/Cmd+Y) to redo.
 
