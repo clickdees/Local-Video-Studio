@@ -1,0 +1,10 @@
+node_modules/
+dist/
+*.log
+.DS_Store
+storage/media/*
+!storage/media/.gitkeep
+storage/projects/*
+!storage/projects/.gitkeep
+storage/exports/*
+!storage/exports/.gitkeep
