@@ -20,6 +20,17 @@ export async function uploadAsset(file: File): Promise<Asset> {
   });
 }
 
+export interface TtsVoice { Name: string; ShortName: string; Gender: string; Locale: string; FriendlyName: string }
+export interface GeneratedSpeech { storageName: string; name: string; url: string; size: number; duration: number | null; generated: boolean; usedBy: string[]; asset: Asset }
+export async function listTtsVoices(): Promise<TtsVoice[]> { return request('/api/tts/voices'); }
+export async function generateSpeech(input: { text: string; voice: string; rate: number; pitch: number }): Promise<Asset> {
+  return request('/api/tts/generate', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(input) });
+}
+export async function listGeneratedSpeech(): Promise<GeneratedSpeech[]> { return request('/api/tts/generated'); }
+export async function deleteGeneratedSpeech(storageName: string): Promise<void> {
+  await request(`/api/tts/generated/${encodeURIComponent(storageName)}`, { method: 'DELETE' });
+}
+
 export interface ProjectListItem { id: string; name: string; updatedAt: string | null }
 export async function listProjects(): Promise<ProjectListItem[]> {
   return request('/api/projects');

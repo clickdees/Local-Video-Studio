@@ -1,12 +1,13 @@
 import http from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
-import { mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { pipeline } from 'node:stream/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { MsEdgeTTS, OUTPUT_FORMAT } from 'msedge-tts';
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -149,6 +150,114 @@ async function handleUpload(req, res, url) {
     await import('node:fs/promises').then(({ rm }) => rm(target, { force: true })).catch(() => {});
     throw error;
   }
+}
+
+function escapeXml(text) {
+  return text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&apos;');
+}
+
+async function handleTtsVoices(res) {
+  const tts = new MsEdgeTTS({ connectionTimeoutMs: 15000 });
+  try { return sendJson(res, 200, await tts.getVoices()); }
+  catch (error) { return sendJson(res, 502, { error: error instanceof Error ? error.message : 'Could not load voices.' }); }
+  finally { tts.close(); }
+}
+
+async function listGeneratedSpeech() {
+  const names = (await readdir(mediaDir)).filter((name) => kindFromMime(getMimeType(name), name) === 'audio');
+  const projects = [];
+  for (const filename of (await readdir(projectsDir)).filter((name) => name.endsWith('.json'))) {
+    try {
+      const data = JSON.parse(await readFile(path.join(projectsDir, filename), 'utf8'));
+      const project = data.project;
+      if (project?.assets?.some((asset) => names.includes(asset.storageName) && asset.kind === 'audio')) {
+        projects.push({ name: project.name || 'Untitled project', assets: project.assets });
+      }
+    } catch { /* Skip damaged project files; they are left untouched. */ }
+  }
+  return Promise.all(names.map(async (storageName) => {
+    const info = await stat(path.join(mediaDir, storageName));
+    const metadata = await probeMedia(path.join(mediaDir, storageName));
+    const referenced = projects.filter((project) => project.assets.some((asset) => asset.storageName === storageName));
+    const asset = referenced[0]?.assets.find((item) => item.storageName === storageName);
+    const generated = /^tts-/i.test(storageName) || /^Speech\s/i.test(asset?.name || '');
+    const name = asset?.name || (generated ? `Generated speech ${storageName.slice(0, 12)}` : `Audio file ${storageName}`);
+    const mediaAsset = {
+      id: asset?.id || `media-${storageName.replace(/[^\w-]/g, '-')}`,
+      name,
+      kind: 'audio',
+      mimeType: asset?.mimeType || getMimeType(storageName),
+      size: info.size,
+      duration: metadata.duration || asset?.duration || null,
+      width: null,
+      height: null,
+      url: `/media/${storageName}`,
+      storageName,
+      createdAt: asset?.createdAt || info.birthtime.toISOString(),
+      hasAudio: true,
+      hasVideo: false,
+    };
+    return {
+      storageName, name, generated, asset: mediaAsset,
+      url: `/media/${storageName}`, size: info.size, duration: metadata.duration,
+      usedBy: referenced.map((project) => project.name),
+    };
+  }));
+}
+
+async function handleDeleteGeneratedSpeech(res, storageName) {
+  if (!/^(?:tts-)?[a-f0-9-]{36}\.(?:mp3|wav|m4a|aac|ogg|flac)$/i.test(storageName)) return sendJson(res, 400, { error: 'Invalid audio file ID.' });
+  for (const filename of (await readdir(projectsDir)).filter((name) => name.endsWith('.json'))) {
+    try {
+      const data = JSON.parse(await readFile(path.join(projectsDir, filename), 'utf8'));
+      if (data.project?.assets?.some((asset) => asset.storageName === storageName && asset.kind === 'audio')) {
+        return sendJson(res, 409, { error: `This audio is still used by “${data.project.name || 'Untitled project'}”. Remove it from that project before deleting the file.` });
+      }
+    } catch { /* Leave damaged project files alone and continue checking the others. */ }
+  }
+  try {
+    await unlink(path.join(mediaDir, storageName));
+    return sendJson(res, 200, { ok: true });
+  } catch (error) {
+    if (error?.code === 'ENOENT') return sendJson(res, 404, { error: 'Generated audio file not found.' });
+    throw error;
+  }
+}
+
+async function handleTtsGenerate(req, res) {
+  let tts;
+  let target;
+  try {
+    const data = await readJsonBody(req, 64 * 1024);
+    const text = String(data.text || '').trim();
+    const voice = String(data.voice || '');
+    if (!text) return sendJson(res, 400, { error: 'Enter some text to speak.' });
+    if (text.length > 5000) return sendJson(res, 400, { error: 'Text is limited to 5,000 characters per generation.' });
+    if (!/^[\w-]{2,100}$/.test(voice)) return sendJson(res, 400, { error: 'Choose a valid voice.' });
+    const clamp = (value, min, max, fallback) => Math.min(max, Math.max(min, Number.isFinite(Number(value)) ? Number(value) : fallback));
+    const rate = clamp(data.rate, 0.85, 1.15, 1);
+    const pitch = clamp(data.pitch, -4, 4, 0);
+    const volume = clamp(data.volume, 0, 100, 100);
+    const pitchText = pitch === 0 ? '+0Hz' : `${pitch > 0 ? '+' : ''}${pitch}st`;
+    const id = randomUUID();
+    const storageName = `tts-${id}.mp3`;
+    target = path.join(mediaDir, storageName);
+    tts = new MsEdgeTTS({ connectionTimeoutMs: 15000, synthesisTimeoutMs: 120000 });
+    await tts.setMetadata(voice, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
+    const { audioStream } = tts.toStream(escapeXml(text), { pitch: pitchText, rate, volume });
+    await pipeline(audioStream, createWriteStream(target, { flags: 'wx' }));
+    const info = await stat(target);
+    const metadata = await probeMedia(target);
+    return sendJson(res, 201, {
+      id, name: `Speech ${new Date().toLocaleString()}.mp3`, kind: 'audio', mimeType: 'audio/mpeg', size: info.size,
+      duration: metadata.duration, width: null, height: null, hasAudio: true, hasVideo: false,
+      url: `/media/${storageName}`, storageName, createdAt: new Date().toISOString(),
+      ...(metadata.probeWarning ? { probeWarning: metadata.probeWarning } : {}),
+    });
+  } catch (error) {
+    if (target) await import('node:fs/promises').then(({ rm }) => rm(target, { force: true })).catch(() => {});
+    return sendJson(res, 502, { error: error instanceof Error ? error.message : 'Speech generation failed.' });
+  } finally { tts?.close(); }
 }
 
 async function handleMedia(req, res, pathname) {
@@ -405,6 +514,10 @@ const server = http.createServer(async (req, res) => {
     if (origin && !isLocalStudioOrigin) return sendJson(res, 403, { error: 'This local service only accepts requests from the Local Video Studio interface.' });
     const url = new URL(req.url || '/', `http://${HOST}:${PORT}`);
     if (req.method === 'GET' && url.pathname === '/api/health') return sendJson(res, 200, { ok: true, ffmpeg: await ffmpegAvailable() });
+    if (req.method === 'GET' && url.pathname === '/api/tts/voices') return await handleTtsVoices(res);
+    if (req.method === 'GET' && url.pathname === '/api/tts/generated') return sendJson(res, 200, await listGeneratedSpeech());
+    if (req.method === 'DELETE' && url.pathname.startsWith('/api/tts/generated/')) return await handleDeleteGeneratedSpeech(res, decodeURIComponent(url.pathname.slice('/api/tts/generated/'.length)));
+    if (req.method === 'POST' && url.pathname === '/api/tts/generate') return await handleTtsGenerate(req, res);
     if (req.method === 'POST' && url.pathname === '/api/assets') return await handleUpload(req, res, url);
     if (req.method === 'POST' && url.pathname === '/api/export') return await handleExport(req, res);
     if (req.method === 'GET' && url.pathname.startsWith('/exports/')) return await handleExportFile(req, res, url.pathname);

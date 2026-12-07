@@ -5,7 +5,7 @@ import {
   Maximize2, Minimize2, Plus, Redo2, Save, Scissors, Settings2, Sparkles, Trash2, Undo2, Upload,
   Video, X,
 } from 'lucide-react';
-import { checkHealth, deleteProject, exportProject, listProjects, loadProject, saveProject, uploadAsset, type ProjectListItem } from './api';
+import { checkHealth, deleteGeneratedSpeech, deleteProject, exportProject, generateSpeech, listGeneratedSpeech, listProjects, listTtsVoices, loadProject, saveProject, uploadAsset, type GeneratedSpeech, type ProjectListItem, type TtsVoice } from './api';
 import {
   applyOperation as applyOperationForValidation, clipDuration, createEditorState, createProject, editorReducer, formatDuration,
   getDefaultTrack, prettyTime, projectDuration,
@@ -255,8 +255,20 @@ export default function App() {
   const [backendStatus, setBackendStatus] = useState<'checking' | 'ready' | 'offline'>('checking');
   const [ffmpegReady, setFfmpegReady] = useState(false);
   const [timelineZoom, setTimelineZoom] = useState(PIXELS_PER_SECOND);
+  const [timelineCollapsed, setTimelineCollapsed] = useState(false);
   const [dragPreview, setDragPreview] = useState<TimelineDrag | null>(null);
   const [showImportDrop, setShowImportDrop] = useState(false);
+  const [ttsOpen, setTtsOpen] = useState(false);
+  const [ttsText, setTtsText] = useState('');
+  const [ttsVoices, setTtsVoices] = useState<TtsVoice[]>([]);
+  const [ttsVoice, setTtsVoice] = useState('');
+  const [ttsRate, setTtsRate] = useState(1);
+  const [ttsPitch, setTtsPitch] = useState(0);
+  const [ttsLoadingVoices, setTtsLoadingVoices] = useState(false);
+  const [ttsGenerating, setTtsGenerating] = useState(false);
+  const [generatedSpeechOpen, setGeneratedSpeechOpen] = useState(false);
+  const [generatedSpeech, setGeneratedSpeech] = useState<GeneratedSpeech[]>([]);
+  const [loadingGeneratedSpeech, setLoadingGeneratedSpeech] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const timelineScrollRef = useRef<HTMLDivElement>(null);
   const rulerLaneRef = useRef<HTMLDivElement>(null);
@@ -517,6 +529,93 @@ export default function App() {
     const operation: EditorOperation = { type: 'addClip', id: clipId, assetId: asset.id, trackId: track.id, start: at };
     try { applyOperationForValidation(project, operation); dispatch({ type: 'execute', label: `Add ${asset.kind} to timeline`, operations: [operation] }); setSelectedClipId(clipId); setSelectedTextId(null); }
     catch (error) { showNotice(error instanceof Error ? error.message : 'Could not add the clip.'); }
+  }
+
+  async function openTtsGenerator() {
+    setTtsOpen((open) => !open);
+    if (ttsVoices.length || ttsLoadingVoices) return;
+    setTtsLoadingVoices(true);
+    try {
+      const voices = await listTtsVoices();
+      const sorted = voices.slice().sort((a, b) => a.Locale.localeCompare(b.Locale) || a.FriendlyName.localeCompare(b.FriendlyName));
+      setTtsVoices(sorted);
+      setTtsVoice(sorted.find((voice) => voice.ShortName === 'en-US-AriaNeural')?.ShortName || sorted[0]?.ShortName || '');
+    } catch (error) { showNotice(error instanceof Error ? error.message : 'Could not load speech voices.'); }
+    finally { setTtsLoadingVoices(false); }
+  }
+
+  async function createSpeech() {
+    if (!ttsText.trim() || !ttsVoice || ttsGenerating) return;
+    setTtsGenerating(true);
+    try {
+      const asset = await generateSpeech({ text: ttsText, voice: ttsVoice, rate: ttsRate, pitch: ttsPitch });
+      dispatch({ type: 'addAsset', asset });
+      const track = getDefaultTrack(project, asset);
+      if (!track) { showNotice('Speech was generated and added to the media library, but no audio track exists.'); return; }
+      const operation: EditorOperation = { type: 'addClip', id: `clip-${crypto.randomUUID()}`, assetId: asset.id, trackId: track.id, start: playhead, label: 'Generated speech' };
+      try {
+        applyOperationForValidation({ ...project, assets: [...project.assets, asset] }, operation);
+        dispatch({ type: 'execute', label: 'Add generated speech to timeline', operations: [operation] });
+        setSelectedClipId(operation.id || null);
+        setSelectedTextId(null);
+        setTtsText('');
+        showNotice('Speech generated and added to the timeline.');
+      } catch (error) { showNotice(error instanceof Error ? error.message : 'Speech was generated but could not be placed on the timeline.'); }
+    } catch (error) { showNotice(error instanceof Error ? error.message : 'Speech generation failed.'); }
+    finally { setTtsGenerating(false); }
+  }
+
+  async function refreshGeneratedSpeech() {
+    setLoadingGeneratedSpeech(true);
+    try { setGeneratedSpeech(await listGeneratedSpeech()); }
+    catch (error) { showNotice(error instanceof Error ? error.message : 'Could not load generated audio.'); }
+    finally { setLoadingGeneratedSpeech(false); }
+  }
+
+  async function openGeneratedSpeechLibrary() {
+    setGeneratedSpeechOpen(true);
+    await refreshGeneratedSpeech();
+  }
+
+  async function permanentlyDeleteSpeech(item: GeneratedSpeech) {
+    if (project.assets.some((asset) => asset.storageName === item.storageName)) {
+      showNotice('Remove this audio from the current project before deleting its file.');
+      return;
+    }
+    if (item.usedBy.length) {
+      showNotice(`This audio is still used by ${item.usedBy.join(', ')}. Remove it from those saved projects first.`);
+      return;
+    }
+    if (!window.confirm(`Permanently delete ${item.name}? This removes the audio file from this computer.`)) return;
+    try {
+      await deleteGeneratedSpeech(item.storageName);
+      setGeneratedSpeech((items) => items.filter((entry) => entry.storageName !== item.storageName));
+      showNotice('Generated audio permanently deleted.');
+    } catch (error) {
+      showNotice(error instanceof Error ? error.message : 'Could not delete generated audio.');
+      await refreshGeneratedSpeech();
+    }
+  }
+
+  function addLocalAudioToTimeline(item: GeneratedSpeech) {
+    let asset = project.assets.find((entry) => entry.storageName === item.storageName);
+    const isNewAsset = !asset;
+    if (!asset) {
+      const id = project.assets.some((entry) => entry.id === item.asset.id) ? `asset-${crypto.randomUUID()}` : item.asset.id;
+      asset = { ...item.asset, id };
+    }
+    const candidate = isNewAsset ? { ...project, assets: [...project.assets, asset] } : project;
+    const track = getDefaultTrack(candidate, asset);
+    if (!track) { showNotice('No compatible audio track exists.'); return; }
+    const operation: EditorOperation = { type: 'addClip', id: `clip-${crypto.randomUUID()}`, assetId: asset.id, trackId: track.id, start: playhead, label: item.generated ? 'Generated speech' : asset.name };
+    try {
+      applyOperationForValidation(candidate, operation);
+      if (isNewAsset) dispatch({ type: 'addAsset', asset });
+      dispatch({ type: 'execute', label: 'Add local audio to timeline', operations: [operation] });
+      setSelectedClipId(operation.id || null);
+      setSelectedTextId(null);
+      showNotice(`${item.name} added to the timeline at ${prettyTime(playhead)}.`);
+    } catch (error) { showNotice(error instanceof Error ? error.message : 'Could not add this audio to the timeline.'); }
   }
 
   function handlePointerDown(event: ReactPointerEvent, mode: DragMode, clip?: Clip) {
@@ -873,9 +972,19 @@ export default function App() {
           <div className="panel-heading"><div><Layers3 size={16} /><h2>Media library</h2></div><span className="count-badge">{project.assets.length}</span></div>
           <div className="media-toolbar">
             <button className="add-media-button" onClick={() => fileInputRef.current?.click()} disabled={uploading}><Upload size={15} />{uploading ? 'Importing…' : 'Import media'}</button>
+            <button className="tts-open-button" onClick={() => void openTtsGenerator()}><AudioLines size={15} />Generate speech</button>
             <input ref={fileInputRef} type="file" multiple accept="video/*,image/*,audio/*,.mkv,.avi,.flac" hidden onChange={(event) => event.target.files && void importFiles(event.target.files)} />
           </div>
           <div className="media-tip">Import files here first. Add them to the timeline when you're ready.</div>
+          <button className="generated-library-button" onClick={() => void openGeneratedSpeechLibrary()}><FileAudio size={14} />Manage local audio files</button>
+          {ttsOpen && <div className="tts-generator">
+            <div className="tts-heading"><strong>Text to speech</strong><span>Generated speech lands at {prettyTime(playhead)} on the audio track.</span></div>
+            <label className="field-label">Text to speak<textarea value={ttsText} onChange={(event) => setTtsText(event.target.value)} maxLength={5000} rows={4} placeholder="Write narration or dialogue…" /></label>
+            <label className="field-label">Voice<select value={ttsVoice} onChange={(event) => setTtsVoice(event.target.value)} disabled={ttsLoadingVoices || !ttsVoices.length}><option value="">{ttsLoadingVoices ? 'Loading voices…' : 'Select a voice'}</option>{ttsVoices.map((voice) => <option key={voice.ShortName} value={voice.ShortName}>{voice.FriendlyName} · {voice.Locale} · {voice.Gender}</option>)}</select></label>
+            <div className="tts-controls"><label className="field-label">Speed <select value={ttsRate} onChange={(event) => setTtsRate(Number(event.target.value))}><option value={0.85}>Slower</option><option value={1}>Normal</option><option value={1.15}>Faster</option></select></label><label className="field-label">Pitch <select value={ttsPitch} onChange={(event) => setTtsPitch(Number(event.target.value))}><option value={-2}>Lower</option><option value={0}>Normal</option><option value={2}>Higher</option></select></label></div>
+            <button className="tts-generate-button" onClick={() => void createSpeech()} disabled={!ttsText.trim() || !ttsVoice || ttsGenerating || ttsLoadingVoices}>{ttsGenerating ? 'Generating speech…' : 'Generate & add to timeline'}</button>
+            <div className="tts-footnote">Uses Microsoft Edge’s online speech service. Text is sent to Microsoft to generate audio.</div>
+          </div>}
           <div className="asset-list">
             {project.assets.map((asset) => (
               <div className="asset-card" key={asset.id}>
@@ -981,8 +1090,8 @@ export default function App() {
         </aside>
       </main>
 
-      <section className="timeline-panel">
-        <div className="timeline-header"><div className="timeline-title"><AudioLines size={16} /><h2>Timeline</h2><span className="timeline-duration">{prettyTime(duration)}</span></div><div className="timeline-tools"><button className="icon-button" onClick={() => dispatch({ type: 'undo' })} disabled={!state.undoStack.length} title="Undo (Ctrl/Cmd + Z)"><Undo2 size={16} /></button><button className="icon-button" onClick={() => dispatch({ type: 'redo' })} disabled={!state.redoStack.length} title="Redo (Ctrl/Cmd + Shift + Z)"><Redo2 size={16} /></button><div className="tool-divider" /><button className="zoom-button" onClick={() => setTimelineZoom((value) => Math.max(24, value - 6))} title="Zoom out">−</button><span className="zoom-value">{Math.round((timelineZoom / PIXELS_PER_SECOND) * 100)}%</span><button className="zoom-button" onClick={() => setTimelineZoom((value) => Math.min(120, value + 6))} title="Zoom in">+</button><div className="tool-divider" /><button className="add-track-button" onClick={() => addTrack('video')}><Plus size={13} />Video track</button><button className="add-track-button" onClick={() => addTrack('audio')}><Plus size={13} />Audio track</button><button className="add-track-button" onClick={() => addTrack('text')}><Plus size={13} />Text track</button><button className="add-track-button" onClick={addTextOverlay} title={activeTextTrack ? `Add text to ${activeTextTrack.name}` : 'Add a text track first'}><Plus size={13} />Add text{activeTextTrack ? ` · ${activeTextTrack.name}` : ''}</button></div></div>
+      <section className={`timeline-panel ${timelineCollapsed ? 'collapsed' : ''}`}>
+        <div className="timeline-header"><div className="timeline-title"><AudioLines size={16} /><h2>Timeline</h2><span className="timeline-duration">{prettyTime(duration)}</span></div><div className="timeline-tools"><button className="icon-button" onClick={() => dispatch({ type: 'undo' })} disabled={!state.undoStack.length} title="Undo (Ctrl/Cmd + Z)"><Undo2 size={16} /></button><button className="icon-button" onClick={() => dispatch({ type: 'redo' })} disabled={!state.redoStack.length} title="Redo (Ctrl/Cmd + Shift + Z)"><Redo2 size={16} /></button><div className="tool-divider" /><button className="zoom-button" onClick={() => setTimelineZoom((value) => Math.max(24, value - 6))} title="Zoom out">−</button><span className="zoom-value">{Math.round((timelineZoom / PIXELS_PER_SECOND) * 100)}%</span><button className="zoom-button" onClick={() => setTimelineZoom((value) => Math.min(120, value + 6))} title="Zoom in">+</button><div className="tool-divider" /><button className="add-track-button" onClick={() => addTrack('video')}><Plus size={13} />Video track</button><button className="add-track-button" onClick={() => addTrack('audio')}><Plus size={13} />Audio track</button><button className="add-track-button" onClick={() => addTrack('text')}><Plus size={13} />Text track</button><button className="add-track-button" onClick={addTextOverlay} title={activeTextTrack ? `Add text to ${activeTextTrack.name}` : 'Add a text track first'}><Plus size={13} />Add text{activeTextTrack ? ` · ${activeTextTrack.name}` : ''}</button><button className="icon-button timeline-collapse-button" onClick={() => setTimelineCollapsed((value) => !value)} title={timelineCollapsed ? 'Restore timeline' : 'Minimize timeline'} aria-label={timelineCollapsed ? 'Restore timeline' : 'Minimize timeline'}>{timelineCollapsed ? <Maximize2 size={15} /> : <Minimize2 size={15} />}</button></div></div>
         <div className="timeline-scroll" ref={timelineScrollRef}>
           <div className="timeline-grid" style={{ width: LABEL_WIDTH + timelineWidth }}>
             <div className="ruler-label">TRACKS</div>
@@ -1027,6 +1136,11 @@ export default function App() {
       </section>
 
       {showCanvasSettings && <div className="app-dialog-backdrop" onClick={(event) => { if (event.target === event.currentTarget) setShowCanvasSettings(false); }}><section className="app-dialog" role="dialog" aria-modal="true" aria-labelledby="canvas-dialog-title"><div className="app-dialog-header"><div><strong id="canvas-dialog-title">Canvas settings</strong><span>Choose the shape for your finished video.</span></div><button className="icon-button" onClick={() => setShowCanvasSettings(false)} aria-label="Close canvas settings"><X size={15} /></button></div><div className="aspect-choice-grid"><button className={`aspect-choice ${project.canvas.aspectRatio === '16:9' ? 'selected' : ''}`} onClick={() => changeCanvasAspect('16:9')}><span className="aspect-preview landscape" /><strong>16:9 · Landscape</strong><small>1920 × 1080 · Long-form video</small></button><button className={`aspect-choice ${project.canvas.aspectRatio === '9:16' ? 'selected' : ''}`} onClick={() => changeCanvasAspect('9:16')}><span className="aspect-preview portrait" /><strong>9:16 · Portrait</strong><small>1080 × 1920 · Shorts and vertical video</small></button></div><p className="dialog-note">The full source image stays visible. Media that has a different shape will have empty space around it.</p></section></div>}
+      {generatedSpeechOpen && <div className="app-dialog-backdrop" onClick={(event) => { if (event.target === event.currentTarget) setGeneratedSpeechOpen(false); }}><section className="app-dialog generated-speech-dialog" role="dialog" aria-modal="true" aria-labelledby="generated-speech-title"><div className="app-dialog-header"><div><strong id="generated-speech-title">Local audio files</strong><span>Listen to generated and imported audio on this computer. Deleting removes the file permanently.</span></div><button className="icon-button" onClick={() => setGeneratedSpeechOpen(false)} aria-label="Close local audio library"><X size={15} /></button></div><div className="generated-speech-toolbar"><span>{generatedSpeech.length} file{generatedSpeech.length === 1 ? '' : 's'}</span><button className="secondary-button" onClick={() => void refreshGeneratedSpeech()} disabled={loadingGeneratedSpeech}>{loadingGeneratedSpeech ? 'Refreshing…' : 'Refresh list'}</button></div><div className="generated-speech-list">{generatedSpeech.map((item) => {
+        const usedInCurrentProject = project.assets.some((asset) => asset.storageName === item.storageName);
+        const protectedFile = usedInCurrentProject || item.usedBy.length > 0;
+        return <article className="generated-speech-item" key={item.storageName}><div className="generated-speech-info"><strong title={item.name}>{item.name}</strong><span>{item.generated ? 'Generated speech' : 'Imported audio'} · {formatDuration(item.duration)} · {humanBytes(item.size)}{item.usedBy.length ? ` · Saved in ${item.usedBy.join(', ')}` : ''}{usedInCurrentProject && !item.usedBy.length ? ' · In current project' : ''}</span><audio controls preload="none" src={item.url}>Audio playback is not supported in this browser.</audio></div><div className="generated-speech-actions"><button className="generated-speech-add" onClick={() => addLocalAudioToTimeline(item)} title="Add audio at the current playhead" aria-label={`Add ${item.name} to timeline`}><Plus size={14} />Add</button><button className="danger-button generated-speech-delete" onClick={() => void permanentlyDeleteSpeech(item)} disabled={protectedFile} title={usedInCurrentProject ? 'Remove this audio from the current project first' : item.usedBy.length ? 'Remove this audio from its saved projects first' : 'Permanently delete audio file'} aria-label={`Permanently delete ${item.name}`}><Trash2 size={14} /></button></div></article>;
+      })}{!loadingGeneratedSpeech && !generatedSpeech.length && <div className="generated-speech-empty"><FileAudio size={22} /><strong>No local audio files found</strong><span>Generated speech and imported audio files stored by this project will appear here.</span></div>}</div><p className="dialog-note">Audio used in the current or saved projects is protected. Remove it from those projects before deleting the file.</p></section></div>}
       {preflightWarnings && <div className="app-dialog-backdrop" onClick={(event) => { if (event.target === event.currentTarget) setPreflightWarnings(null); }}><section className="app-dialog export-review-dialog" role="dialog" aria-modal="true" aria-labelledby="export-review-title"><div className="app-dialog-header"><div><strong id="export-review-title">Review before export</strong><span>Local Video Studio found a few things to check.</span></div><button className="icon-button" onClick={() => setPreflightWarnings(null)} aria-label="Close export review"><X size={15} /></button></div><ul className="export-warning-list">{preflightWarnings.map((warning, index) => <li key={index}><Gauge size={15} /><span>{warning}</span></li>)}</ul><div className="dialog-actions"><button className="secondary-button" onClick={() => { setPreflightWarnings(null); setShowCanvasSettings(true); }}>Canvas settings</button><button className="secondary-button" onClick={() => setPreflightWarnings(null)}>Cancel export</button><button className="tool-button primary" onClick={() => { setPreflightWarnings(null); void runExport(); }}>Continue anyway</button></div></section></div>}
       {showImportDrop && <div className="drop-overlay"><div><Upload size={28} /><strong>Drop media to import</strong><span>Files will be stored in this project's local media folder.</span></div></div>}
       {notice && <div className="toast"><Check size={15} />{notice}<button onClick={() => setNotice('')}><X size={14} /></button></div>}
